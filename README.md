@@ -9,10 +9,6 @@
   No accounts. No installs. No servers. Just open a tab and write.
 </p>
 
-<p align="center">
-  <a href="https://tex.swimmingbrain.dev"><strong>Try it now &rarr; tex.swimmingbrain.dev</strong></a>
-</p>
-
 I built this because I was tired of paying for features that should be free. I wrote my thesis last year in LaTeX and spent more time fighting tooling than actually writing. Online solutions lock git sync behind a paywall. Local setups break between machines. I wanted something that just works. Open a browser, write LaTeX, get a PDF.
 
 So I built it.
@@ -201,9 +197,6 @@ git clone https://github.com/<your-username>/<your-repo>.git texbrain
 cd texbrain
 ```
 
-(For the original upstream project: `https://github.com/swimmingbrain/texbrain.git`. It does not have the
-local compile server.)
-
 ### 3. Install dependencies
 
 ```
@@ -378,17 +371,6 @@ pnpm install
 | `src/lib/ui/PdfViewer.svelte` | double-click on the PDF, highlight box |
 | `src/routes/editor/+page.svelte` | Draft button, jump logic between PDF and editor |
 
-## Running locally (original, browser engine only)
-
-```bash
-git clone https://github.com/swimmingbrain/texbrain.git
-cd texbrain
-pnpm install
-pnpm dev
-```
-
-Open `http://localhost:5173` in Chrome or Edge.
-
 ## Browser support
 
 Full functionality requires the File System Access API, which is available in Chromium-based browsers (Chrome, Edge, Arc, Brave, Opera). Firefox and Safari can still use the editor with the virtual filesystem fallback, but won't be able to read/write directly to local folders.
@@ -401,4 +383,4 @@ There is no formal process. Fork, change, open a pull request. [docs/CONTRIBUTIN
 
 MIT
 
-Built by [Braian Plaku](https://swimmingbrain.dev)
+Based on [TeXbrain](https://github.com/swimmingbrain/texbrain) by Braian Plaku (MIT).
