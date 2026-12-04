@@ -7,3 +7,7 @@ static/swiftlatex/** -text
 
 *.png binary
 *.wasm binary
+
+# windows batch files need crlf or labels and goto can break
+*.bat text eol=crlf
+*.cmd text eol=crlf

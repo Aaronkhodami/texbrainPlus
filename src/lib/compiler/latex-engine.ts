@@ -1,6 +1,7 @@
 import { base } from '$app/paths';
 import { patchBiblatexFiles } from './bibliography';
 import { setCompileBusy, warmOfflineCache } from './offline-cache';
+import { compileLocal, localServerAvailable } from './local-compile';
 
 let engine: any = null;
 let loadPromise: Promise<void> | null = null;
@@ -153,6 +154,7 @@ export async function getEngine(): Promise<any> {
 }
 
 export async function warmup(): Promise<void> {
+  if (await localServerAvailable()) return;
   const eng = await getEngine();
   if (!onDemandAvailable) await preloadFallback(eng);
 }
@@ -175,6 +177,11 @@ export async function compileLaTeX(
   files: Map<string, string>,
   binaryFiles?: Map<string, ArrayBuffer>
 ): Promise<CompileResult> {
+  // a local tex installation wins when its server is running
+  if (await localServerAvailable()) {
+    return compileLocal(mainFile, files, binaryFiles);
+  }
+
   const eng = await getEngine();
   if (!onDemandAvailable) await preloadFallback(eng);
 

@@ -5,6 +5,8 @@
   "private": true,
   "scripts": {
     "dev": "vite dev",
+    "compile-server": "node local-compile/server.mjs",
+    "dev:local": "node local-compile/dev-all.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
@@ -37,8 +39,9 @@
     "buffer": "^6.0.3",
     "isomorphic-git": "^1.27.1",
     "pdfjs-dist": "^4.9.155",
+    "trystero": "^0.27.0",
     "y-codemirror.next": "^0.3.5",
-    "y-webrtc": "^10.3.0",
+    "y-protocols": "^1.0.7",
     "yjs": "^13.6.30"
   }
 }

@@ -78,6 +78,13 @@ export async function readFileFromHandle(handle: FileSystemFileHandle): Promise<
 }
 
 export async function saveLocalFile(handle: FileSystemFileHandle, content: string): Promise<void> {
+  // handles restored or dropped may need write permission re-granted
+  const h = handle as any;
+  if (h.queryPermission && (await h.queryPermission({ mode: 'readwrite' })) !== 'granted') {
+    if ((await h.requestPermission({ mode: 'readwrite' })) !== 'granted') {
+      throw new Error('write permission to the file was denied');
+    }
+  }
   const writable = await handle.createWritable();
   await writable.write(content);
   await writable.close();

@@ -1,11 +1,47 @@
+# dependencies and build output
 node_modules/
+.pnpm-store/
 .svelte-kit/
 build/
+dist/
+coverage/
+vite.config.ts.timestamp-*
+
+# secrets and local settings
 .env
 .env.*
-.DS_Store
 *.local
+.claude/
+.vscode/
+.idea/
+*.code-workspace
+
+# os files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# logs
 *.log
+npm-debug.log*
+pnpm-debug.log*
 # real engine transcripts the parser tests run against
 !src/lib/compiler/fixtures/*.log
 *.tgz
+
+# latex build files, in case a document is compiled inside the repo
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.out
+*.run.xml
+*.synctex.gz
+*.toc
+*.lof
+*.lot
+*.nav
+*.snm
+*.vrb

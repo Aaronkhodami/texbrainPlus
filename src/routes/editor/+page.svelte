@@ -6,14 +6,15 @@
   import { sidebarOpen, previewOpen, snippetPickerOpen, commandPaletteOpen, cloneDialogOpen, compileStatus, compileLog, compileRawLog, compileProblems, previewTab, addToast } from '$lib/stores/app';
   import { files, activeFile, activeFileId, updateFileContent, markFileSaved, projectHandle, entryPoint, openFileTab, closeFileTab, setActiveTab } from '$lib/project/store';
   import { readFileFromHandle } from '$lib/fs/local-fs';
-  import { handleOpenFile, handleSaveFile, handleSaveFileAs, handleDroppedFiles, handleOpenDirectory, handleNewProject, cloneProject, reopenEntryPointPicker, refreshProjectTree, supportsFileSystemAccess, findProjectFile, handleOpenFileFromTree, openBrowserProject } from '$lib/project/manager';
+  import { handleOpenFile, handleSaveFile, handleSaveFileAs, handleDroppedFiles, handleOpenDirectory, handleNewProject, cloneProject, reopenEntryPointPicker, refreshProjectTree, supportsFileSystemAccess, findProjectFile, handleOpenFileFromTree, openBrowserProject, openRecentProject } from '$lib/project/manager';
   import { listVirtualProjects } from '$lib/fs/virtual-fs';
-  import { insertAtCursor, createEditor, replaceEditorContent, gotoLine } from '$lib/editor/setup';
+  import { insertAtCursor, createEditor, replaceEditorContent, gotoLine, flashRange } from '$lib/editor/setup';
   import { tick } from 'svelte';
   import { locateByNeedle, type Problem } from '$lib/compiler/log';
   import type { EditorView } from '@codemirror/view';
   import type { Snippet as SnippetDef } from '$lib/snippets/index';
   import { compileLaTeX, resetWorkDir, warmup } from '$lib/compiler/latex-engine';
+  import { synctexEdit, synctexView } from '$lib/compiler/local-compile';
   import { injectImagePlaceholders, findMissingIncludes, buildIncludeMap } from '$lib/compiler/scan';
   import { viewFromWorkDir, projectPath } from '$lib/compiler/work-dir';
   import { readProjectFiles } from '$lib/fs/read-project';
@@ -50,6 +51,8 @@
   import GitPanel from '$lib/ui/GitPanel.svelte';
   import DrawioEditor from '$lib/ui/DrawioEditor.svelte';
   import NotesButton from '$lib/ui/NotesButton.svelte';
+  import RecentMenu from '$lib/ui/RecentMenu.svelte';
+  import { recentProjects } from '$lib/project/recent';
 
   let editorView: EditorView | null = null;
   let pdfData: Uint8Array | undefined = undefined;
@@ -488,6 +491,13 @@
     }, 1000);
   }
 
+  function toggleDraft() {
+    const on = !get(preferences).draftMode;
+    preferences.update(p => ({ ...p, draftMode: on }));
+    addToast(on ? 'Draft on: images are skipped, compiles are fast' : 'Draft off: compiling everything with images', 'info', 2500);
+    doCompile();
+  }
+
   function toggleAutoCompile() {
     const on = !get(preferences).autoCompile;
     preferences.update(p => ({ ...p, autoCompile: on }));
@@ -501,7 +511,8 @@
   // document that was never saved doesn't get a save dialog thrown at it,
   // the save button and ctrl+shift+s are there for that
   async function saveAndCompile() {
-    if (get(activeFile)?.handle) await handleSaveFile();
+    // never skip silently: a file without a disk location goes through Save As
+    await handleSaveFile();
     doCompile();
   }
 
@@ -519,12 +530,47 @@
     cursorCol = col;
   }
 
+  // a word is letters and digits, tex markup around it doesn't count
+  const WORD_CORE = /[\p{L}\p{N}]/u;
+  const coreOf = (w: string) => (w.match(/[\p{L}\p{N}]+/u) || [''])[0];
+  function wordRegex(word: string): RegExp {
+    const core = coreOf(word).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?<![\\p{L}\\p{N}])${core}(?![\\p{L}\\p{N}])`, 'giu');
+  }
+  // how many times a word occurs in a piece of text
+  function countWord(text: string, word: string): number {
+    if (!coreOf(word)) return 0;
+    return (text.match(wordRegex(word)) || []).length;
+  }
+
   // double-click in editor jumps pdf to approximate cursor position
-  function handleEditorDblClick() {
+  async function handleEditorDblClick() {
     if (!editorView || !pdfData) return;
     const state = editorView.state;
-    const pos = state.selection.main.head;
+    const sel = state.selection.main;
+    const pos = sel.head;
     const line = state.doc.lineAt(pos);
+
+    // what to mark on the pdf: the selected word(s), or the whole line when
+    // nothing or the whole line is selected (triple click)
+    const selText = state.sliceDoc(sel.from, Math.min(sel.to, line.to));
+    const wholeLine = sel.empty || sel.to > line.to || (sel.from <= line.from && sel.to >= line.to)
+      || selText.trim() === line.text.trim();
+    const words = wholeLine ? [] : selText.split(/\s+/).filter(w => WORD_CORE.test(w));
+    // the n-th time this word shows up in the line, to tell equal words apart
+    const nth = words.length ? countWord(line.text.slice(0, sel.from - line.from), words[0]) : 0;
+
+    // exact answer from synctex when the local compile server built the pdf
+    const af = get(activeFile);
+    const rel = af ? (af.path || af.name) : '';
+    if (rel && lastWorkDir !== null && rel.startsWith(lastWorkDir)) {
+      const hit = await synctexView(rel.slice(lastWorkDir.length), line.number, pos - line.from);
+      if (hit) {
+        await pdfViewer?.highlightSelection(hit.boxes, words, nth);
+        return;
+      }
+    }
+
     const startLine = Math.max(1, line.number - 1);
     const endLine = Math.min(state.doc.lines, line.number + 1);
     let context = '';
@@ -553,19 +599,50 @@
   // the file from the project when it isn't open yet
   async function jumpToProblem(p: Problem) {
     if (!p.file || !p.line || p.inPackage) return;
-    const matches = (t: { path: string; name: string }) => t.path === p.file || t.name === p.file || t.path.endsWith('/' + p.file);
+    await jumpToSource(p.file, p.line);
+  }
+
+  // opens a project file (from its tab or the project folder) at a line
+  async function jumpToSource(file: string, line: number, target?: { word: string; nth: number }) {
+    const matches = (t: { path: string; name: string }) => t.path === file || t.name === file || t.path.endsWith('/' + file);
     let tab = get(files).find(matches);
     if (!tab) {
-      const entry = findProjectFile(p.file);
+      const entry = findProjectFile(file);
       if (entry?.handle) {
         await handleOpenFileFromTree(entry.handle, entry.path);
         tab = get(files).find(matches);
       }
     }
-    if (!tab) { addToast(`${p.file} isn't open, and it isn't in the project folder either`, 'info', 4000); return; }
+    if (!tab) { addToast(`${file} isn't open, and it isn't in the project folder either`, 'info', 4000); return; }
     if (get(activeFileId) !== tab.id) setActiveTab(tab.id);
     await tick();
-    if (editorView) gotoLine(editorView, p.line);
+    if (!editorView) return;
+    gotoLine(editorView, line);
+    if (!target) return;
+    // mark the clicked word, or the line when that word can't be found in it
+    const l = editorView.state.doc.line(Math.max(1, Math.min(line, editorView.state.doc.lines)));
+    let from = l.from + (l.text.length - l.text.trimStart().length);
+    let to = l.to;
+    if (coreOf(target.word)) {
+      const found = [...l.text.matchAll(wordRegex(target.word))];
+      const m = found[Math.min(target.nth, found.length - 1)];
+      if (m && m.index !== undefined) {
+        from = l.from + m.index;
+        to = from + m[0].length;
+        editorView.dispatch({ selection: { anchor: from } });
+      }
+    }
+    flashRange(editorView, from, to);
+  }
+
+  // double click on the pdf: ask synctex which source line made that spot
+  async function handlePdfSourceJump(e: CustomEvent<{ page: number; x: number; y: number }>) {
+    const hit = await synctexEdit(e.detail.page, e.detail.x, e.detail.y);
+    if (!hit) { addToast('No source location for that spot. Compile with the local server first.', 'info', 3000); return; }
+    // which word was clicked, and which of its equal neighbours in that source line
+    const start = await synctexView(hit.file, hit.line, 0);
+    const clicked = await pdfViewer?.wordAt(e.detail.page, e.detail.x, e.detail.y, start && start.page === e.detail.page ? start : null);
+    await jumpToSource(projectPath(lastWorkDir ?? '', hit.file), hit.line, clicked ?? { word: '', nth: 0 });
   }
 
   $: errorCount = $compileProblems.filter(p => p.severity === 'error').length;
@@ -895,6 +972,7 @@
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 13V3a1 1 0 011-1h4l2 2h4a1 1 0 011 1v8a1 1 0 01-1 1H3a1 1 0 01-1-1z" stroke="currentColor" stroke-width="1.3"/></svg>
         <span>Open Folder</span>
       </button>
+      {#if hasFolderAccess}<RecentMenu />{/if}
       <button class="action-btn" on:click={handleOpenFile} title="Open File (Ctrl+O)">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4 1h5l4 4v9a1 1 0 01-1 1H4a1 1 0 01-1-1V2a1 1 0 011-1z" stroke="currentColor" stroke-width="1.3"/><path d="M9 1v4h4" stroke="currentColor" stroke-width="1.3"/></svg>
         <span>Open File</span>
@@ -915,6 +993,10 @@
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M9 1.5L3.5 9h4l-1 5.5L12.5 7h-4L9 1.5z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
         <span>Auto</span>
       </button>
+      <button class="action-btn" class:auto-on={$preferences.draftMode} on:click={toggleDraft} aria-pressed={$preferences.draftMode} title={$preferences.draftMode ? 'Draft: images are skipped for fast compiles. Click to compile with images' : 'Click to skip images for fast compiles (local compile server only)'}>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.3" stroke-dasharray={$preferences.draftMode ? '2 2' : ''}/><circle cx="6" cy="7" r="1" fill="currentColor"/><path d="M3 12l3.5-3 2.5 2 2-1.5 2 2.5" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+        <span>Draft</span>
+      </button>
       {#if $entryPoint}
         <button class="entry-point-label" title="Main file for compilation - click to change" on:click={reopenEntryPointPicker}>{$entryPoint}</button>
       {/if}
@@ -925,10 +1007,10 @@
         {#if $gitChangeCount > 0}<span class="git-change-badge">{$gitChangeCount}</span>{/if}
       </button>
       <NotesButton />
-      <button class="action-btn collab-soon" disabled title="Collaboration coming soon">
+      <button class="action-btn" class:auto-on={$collabActive} on:click={() => collabPanelOpen.set(true)} title={$collabActive ? 'Collaboration session is on, click for the share code' : 'Edit together with someone, live'}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="6" cy="6" r="2.5" stroke="currentColor" stroke-width="1.2"/><path d="M1 13c0-2.2 2.2-4 5-4s5 1.8 5 4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="11.5" cy="5" r="2" stroke="currentColor" stroke-width="1.1"/><path d="M14.5 12c0-1.7-1.3-3-3-3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
         <span>Collab</span>
-        <span class="soon-badge">soon</span>
+        {#if $collabActive && $collabPeers.length > 0}<span class="git-change-badge">{$collabPeers.length}</span>{/if}
       </button>
       <div class="separator"></div>
       <a href="https://github.com/swimmingbrain/texbrain" target="_blank" rel="noopener" class="action-btn" title="GitHub">
@@ -986,8 +1068,8 @@
             />
           </div>
         {:else if $activeFile}
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="editor-pane" style={!isMobile && $previewOpen ? `width:${editorWidth}%` : ''} on:dblclick={handleEditorDblClick}>
+          <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+          <div class="editor-pane" style={!isMobile && $previewOpen ? `width:${editorWidth}%` : ''} on:dblclick={handleEditorDblClick} on:click={(e) => { if (e.detail === 3) handleEditorDblClick(); }} on:keydown={(e) => { if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'j') { e.preventDefault(); handleEditorDblClick(); } }}>
             <div class="cm-wrapper" use:initEditor></div>
           </div>
         {/if}
@@ -1016,7 +1098,7 @@
             </div>
             {#if $previewTab === 'preview'}
               <div class="preview-content">
-                <PdfViewer bind:this={pdfViewer} {pdfData} />
+                <PdfViewer bind:this={pdfViewer} {pdfData} on:sourcejump={handlePdfSourceJump} />
               </div>
             {:else if $previewTab === 'problems'}
               <ProblemsPanel problems={$compileProblems} compiled={$compileStatus !== 'idle'} mainFile={$entryPoint || $activeFile?.name || 'document'} onJump={jumpToProblem} />
@@ -1050,6 +1132,14 @@
                   Clone Repository
                 </button>
               </div>
+              {#if hasFolderAccess && $recentProjects.length > 0}
+                <p class="welcome-desc">Recent folders</p>
+                <div class="welcome-actions">
+                  {#each $recentProjects as entry (entry.id)}
+                    <button class="welcome-btn secondary" on:click={() => openRecentProject(entry)} title="Open {entry.name}">{entry.name}</button>
+                  {/each}
+                </div>
+              {/if}
               {#if browserProjects.length > 0}
                 <p class="welcome-desc">Projects in this browser</p>
                 <div class="welcome-actions">
@@ -1066,6 +1156,8 @@
   </div>
 
   <StatusBar {cursorLine} {cursorCol} {charCount} {wordCount} />
+
+  <CollabPanel onCreateRoom={handleCreateCollabRoom} onJoinRoom={handleJoinCollabRoom} onLeaveRoom={handleLeaveCollab} />
 
   {#if $cloneDialogOpen}
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
@@ -1244,21 +1336,6 @@
     text-align: center;
     line-height: 14px;
     flex-shrink: 0;
-  }
-
-  .collab-soon { opacity: 0.5; cursor: default !important; }
-  .collab-soon:hover { background: transparent !important; }
-  .soon-badge {
-    font-size: 8px;
-    font-weight: 600;
-    font-family: var(--font-editor);
-    color: var(--text-muted);
-    background: var(--bg-deep);
-    border: 1px solid var(--border);
-    padding: 0 3px;
-    line-height: 13px;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
   }
 
   :global(.spin) { animation: spin 1s linear infinite; transform-origin: center; }

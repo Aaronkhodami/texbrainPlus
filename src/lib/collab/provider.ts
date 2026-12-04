@@ -1,5 +1,5 @@
 import * as Y from 'yjs';
-import { WebrtcProvider } from 'y-webrtc';
+import { TrysteroProvider } from './trystero-provider';
 import { get } from 'svelte/store';
 import { collabActive, collabRoom, collabPeers, collabConnected, collabUserName } from './store';
 import type { CollabUser, CollabPeer } from './types';
@@ -15,12 +15,10 @@ const COLORS = [
   { color: '#eab308', colorLight: '#eab30833' },
 ];
 
-// replace with your own signaling server url if the public ones go down
-const SIGNALING = ['wss://signaling.yjs.dev'];
 const SHARE_CODE_SEP = '#';
 
 let ydoc: Y.Doc | null = null;
-let provider: WebrtcProvider | null = null;
+let provider: TrysteroProvider | null = null;
 const userColor = COLORS[Math.floor(Math.random() * COLORS.length)];
 const undoManagers = new Map<string, Y.UndoManager>();
 
@@ -107,11 +105,7 @@ export function createRoom(
     }
   });
 
-  provider = new WebrtcProvider(roomId, doc, {
-    signaling: SIGNALING,
-    maxConns: 20,
-    password: encryptionKey
-  });
+  provider = new TrysteroProvider(roomId, doc, { password: encryptionKey });
 
   provider.awareness.setLocalStateField('user', {
     name: getUserName(),
@@ -140,11 +134,7 @@ export function joinRoom(shareCode: string, password: string | null): Promise<vo
     const doc = new Y.Doc();
     ydoc = doc;
 
-    provider = new WebrtcProvider(roomId, doc, {
-      signaling: SIGNALING,
-      maxConns: 20,
-      password: encryptionKey
-    });
+    provider = new TrysteroProvider(roomId, doc, { password: encryptionKey });
 
     provider.awareness.setLocalStateField('user', {
       name: getUserName(),

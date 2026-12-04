@@ -1,5 +1,5 @@
-import { EditorState, type Extension } from '@codemirror/state';
-import { EditorView, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor, rectangularSelection, crosshairCursor, keymap } from '@codemirror/view';
+import { EditorState, StateEffect, StateField, type Extension } from '@codemirror/state';
+import { EditorView, Decoration, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor, rectangularSelection, crosshairCursor, keymap } from '@codemirror/view';
 import { defaultKeymap as _defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 
 // Mod-/ (toggleComment) belongs to the snippet picker and Mod-Enter
@@ -16,6 +16,44 @@ import { latexLanguage } from './latex-language';
 import { darkEditorTheme, lightEditorTheme, darkHighlight, lightHighlight } from './theme';
 import { tabKeymap } from './keybindings';
 import { latexAutocomplete } from './autocomplete';
+
+// a mark that says where a click on the pdf landed. opaque bright amber with
+// dark text, so it reads the same on the dark and the light theme
+const setFlash = StateEffect.define<{ from: number; to: number } | null>();
+const flashField = StateField.define({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    deco = deco.map(tr.changes);
+    for (const e of tr.effects) {
+      if (e.is(setFlash)) {
+        deco = e.value && e.value.to > e.value.from
+          ? Decoration.set([Decoration.mark({ class: 'cm-jump-flash' }).range(e.value.from, e.value.to)])
+          : Decoration.none;
+      }
+    }
+    return deco;
+  },
+  provide: f => EditorView.decorations.from(f)
+});
+const flashTheme = EditorView.baseTheme({
+  '.cm-jump-flash': {
+    backgroundColor: '#ffd43b',
+    color: '#111',
+    borderRadius: '3px',
+    boxShadow: '0 0 0 2px #ffd43b'
+  }
+});
+const flashTimers = new WeakMap<EditorView, ReturnType<typeof setTimeout>>();
+
+// marks a range for a moment, the mark goes away on its own
+export function flashRange(view: EditorView, from: number, to: number, ms = 2600) {
+  const len = view.state.doc.length;
+  view.dispatch({ effects: setFlash.of({ from: Math.max(0, Math.min(from, len)), to: Math.max(0, Math.min(to, len)) }) });
+  clearTimeout(flashTimers.get(view));
+  flashTimers.set(view, setTimeout(() => {
+    try { view.dispatch({ effects: setFlash.of(null) }); } catch { /* view is gone */ }
+  }, ms));
+}
 
 export interface EditorConfig {
   doc: string;
@@ -116,6 +154,8 @@ export function createEditor(config: EditorConfig): EditorView {
   }
 
   extensions.push(
+    flashField,
+    flashTheme,
     tabKeymap,
     latexLanguage,
     themeExtension,

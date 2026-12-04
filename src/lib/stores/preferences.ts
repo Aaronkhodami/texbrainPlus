@@ -13,6 +13,8 @@ export interface Preferences {
   previewDelay: number;
   // compile on its own a moment after typing stops
   autoCompile: boolean;
+  // local compile server only: images are left out so compiles stay fast
+  draftMode: boolean;
   // remote mirror for latex packages not bundled with the app,
   // empty string disables remote fetching entirely
   texliveMirror: string;
@@ -33,6 +35,7 @@ const defaults: Preferences = {
   autoSaveDelay: 2000,
   previewDelay: 500,
   autoCompile: true,
+  draftMode: false,
   texliveMirror: 'https://texlive.texlyre.org/',
   bridge: false,
   bridgePort: 7332

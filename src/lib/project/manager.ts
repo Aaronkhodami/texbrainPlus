@@ -6,6 +6,7 @@ import { getVirtualRoot, supportsVirtualProjects } from '../fs/virtual-fs';
 import { addToast } from '../stores/app';
 import { cloneInto, notifyFilesChanged } from '../git/engine';
 import type { TreeEntry } from './types';
+import { recordRecent, removeRecent, type RecentEntry } from './recent';
 
 export function supportsFileSystemAccess(): boolean {
   return 'showOpenFilePicker' in window;
@@ -72,6 +73,7 @@ async function startProject(projectDir: FileSystemDirectoryHandle, name: string,
   projectTree.set(tree);
   projectName.set(name);
   projectHandle.set(projectDir);
+  if (supportsFileSystemAccess()) void recordRecent(projectDir);
   entryPoint.set('main.tex');
   await handleOpenFileFromTree(mainFile, 'main.tex');
 }
@@ -99,6 +101,7 @@ export async function cloneProject(url: string, name: string): Promise<void> {
   projectTree.set(tree);
   projectName.set(name);
   projectHandle.set(projectDir);
+  if (supportsFileSystemAccess()) void recordRecent(projectDir);
 
   await pickEntryPoint(tree);
 
@@ -237,12 +240,45 @@ export async function handleOpenDirectory() {
       projectTree.set(result.tree);
       projectName.set(result.name);
       projectHandle.set(result.dirHandle);
+      void recordRecent(result.dirHandle);
       addToast(`Opened project: ${result.name}`, 'success', 2000);
       await pickEntryPoint(result.tree);
     }
   } catch (e: any) {
     if (e.name !== 'AbortError') {
       addToast(`Failed to open directory: ${e.message}`, 'error');
+    }
+  }
+}
+
+// a folder from the recent list. the browser keeps the handle but asks again
+// for permission, that prompt needs this click, so nothing awaits before it
+export async function openRecentProject(entry: RecentEntry) {
+  try {
+    const h = entry.handle as FileSystemDirectoryHandle & {
+      queryPermission?: (o: { mode: string }) => Promise<string>;
+      requestPermission?: (o: { mode: string }) => Promise<string>;
+    };
+    let perm = await h.queryPermission?.({ mode: 'readwrite' });
+    if (perm !== 'granted') perm = await h.requestPermission?.({ mode: 'readwrite' });
+    if (perm !== 'granted') {
+      addToast(`No permission to open ${entry.name}. Allow access when the browser asks.`, 'warning', 5000);
+      return;
+    }
+    const tree = await readTreeFromHandle(entry.handle);
+    projectTree.set(tree);
+    projectName.set(entry.name);
+    projectHandle.set(entry.handle);
+    void recordRecent(entry.handle);
+    addToast(`Opened project: ${entry.name}`, 'success', 2000);
+    await pickEntryPoint(tree);
+  } catch (e: any) {
+    // the folder was moved, renamed or deleted since
+    if (e?.name === 'NotFoundError') {
+      await removeRecent(entry.id);
+      addToast(`${entry.name} isn't there anymore, removed from the recent list.`, 'warning', 5000);
+    } else {
+      addToast(`Failed to open ${entry.name}: ${e.message}`, 'error');
     }
   }
 }
@@ -372,26 +408,73 @@ export async function handleRenameFileInProject(entry: TreeEntry) {
   }
 }
 
+async function isBrowserOnlyHandle(handle: FileSystemFileHandle): Promise<boolean> {
+  try {
+    return (await (await getVirtualRoot()).resolve(handle)) !== null;
+  } catch {
+    return false;
+  }
+}
+
 export async function handleSaveFile() {
-  const file = get(activeFile);
+  let file = get(activeFile);
   if (!file) return;
 
+  // a tab with no handle may still belong to the open project: resolve it
+  if (!file.handle) {
+    const root = get(projectHandle);
+    if (root) {
+      try {
+        let dir: FileSystemDirectoryHandle = root;
+        const parts = file.path.split('/');
+        const leaf = parts.pop()!;
+        for (const p of parts) dir = await dir.getDirectoryHandle(p);
+        const h = await dir.getFileHandle(leaf);
+        files.update(fs => fs.map(f => f.id === file!.id ? { ...f, handle: h } : f));
+        file = { ...file, handle: h };
+      } catch { /* not part of the project, falls through to Save As */ }
+    }
+  }
+
   try {
+    // a handle into the browser's private storage never reaches the disk.
+    // refuse to pretend: link the tab to the real file once, then write there
+    if (file.handle && supportsFileSystemAccess() && (await isBrowserOnlyHandle(file.handle))) {
+      addToast(`"${file.name}" is a browser-only copy, not the file on your drive. Pick the real file to link it.`, 'warning', 8000);
+      const [real] = await window.showOpenFilePicker({
+        multiple: false,
+        types: [{ description: 'LaTeX', accept: { 'text/x-latex': ['.tex', '.bib', '.sty', '.cls'] } }]
+      });
+      files.update(fs => fs.map(f => f.id === file!.id ? { ...f, handle: real } : f));
+      file = { ...file, handle: real };
+    }
     if (file.handle) {
       await saveLocalFile(file.handle, file.content);
+      // read it back so "saved" means the bytes are really in the file
+      const written = await file.handle.getFile();
+      const expected = new TextEncoder().encode(file.content).length;
+      if (written.size !== expected) {
+        throw new Error(`write verification failed (${written.size} bytes on disk, expected ${expected})`);
+      }
       markFileSaved(file.id);
       notifyFilesChanged();
-      addToast('File saved', 'success', 1500);
+      const where = supportsFileSystemAccess()
+        ? ''
+        : ' (inside the browser only, not on your disk. Use Download/Save As to get it out)';
+      console.info('[texbrain] saved to file:', file!.handle!.name, written.size, 'bytes at', new Date(written.lastModified).toLocaleTimeString());
+      addToast(`Saved ${file.path || file.handle.name} at ${new Date(written.lastModified).toLocaleTimeString()}${where}`, 'success', where ? 6000 : 2500);
     } else if (supportsFileSystemAccess()) {
       const handle = await saveLocalFileAs(file.content, file.name);
       if (handle) {
         markFileSaved(file.id);
-        addToast('File saved', 'success', 1500);
+        // remember where it went so the next save overwrites the same file
+        files.update(fs => fs.map(f => f.id === file!.id ? { ...f, handle, name: handle.name } : f));
+        addToast(`Saved as ${handle.name}`, 'success', 1500);
       }
     } else {
       saveFileFallback(file.content, file.name);
       markFileSaved(file.id);
-      addToast('File downloaded', 'success', 1500);
+      addToast('File downloaded to your Downloads folder', 'success', 2500);
     }
   } catch (e: any) {
     if (e.name !== 'AbortError') {
@@ -423,7 +506,26 @@ export async function handleSaveFileAs() {
   }
 }
 
-export function handleDroppedFiles(dataTransfer: DataTransfer) {
+export async function handleDroppedFiles(dataTransfer: DataTransfer) {
+  // chromium can hand over a real file handle for dropped files, so save
+  // writes straight back to that file instead of asking Save As
+  if (supportsFileSystemAccess()) {
+    const entries = Array.from(dataTransfer.items)
+      .filter(i => i.kind === 'file' && typeof (i as any).getAsFileSystemHandle === 'function')
+      .map(i => (i as any).getAsFileSystemHandle() as Promise<FileSystemHandle | null>);
+    if (entries.length) {
+      let opened = 0;
+      for (const h of await Promise.all(entries)) {
+        if (h && h.kind === 'file' && /\.(tex|bib|sty|cls|txt|drawio)$/i.test(h.name)) {
+          try {
+            await handleOpenFileFromTree(h as FileSystemFileHandle, h.name);
+            opened++;
+          } catch { /* fall through to the plain-file path below */ }
+        }
+      }
+      if (opened) return;
+    }
+  }
   const items = Array.from(dataTransfer.files);
   for (const file of items) {
     if (file.name.endsWith('.tex') || file.name.endsWith('.bib') || file.name.endsWith('.sty') || file.name.endsWith('.cls') || file.name.endsWith('.txt') || file.name.endsWith('.drawio')) {
